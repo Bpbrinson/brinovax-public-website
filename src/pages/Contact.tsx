@@ -164,9 +164,7 @@ export default function Contact() {
           </div>
 
           <div className="field">
-            <label htmlFor="phone">
-              Phone number <span className="field-hint">(optional)</span>
-            </label>
+            <label htmlFor="phone">Phone number</label>
             <input
               id="phone"
               name="phone"
