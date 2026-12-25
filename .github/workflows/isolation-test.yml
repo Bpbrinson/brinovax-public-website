@@ -1,0 +1,96 @@
+name: Isolation test (dev role must not reach prod)
+
+# A live negative test. It signs in as the DEV deploy role and tries two
+# things that role must not be able to do: write a file to the PROD bucket and
+# invalidate the PROD distribution. The run passes only if AWS refuses both.
+#
+# If the controls work, nothing in prod changes. If they are broken, one small
+# text file (isolation-test.txt) lands in the prod bucket and the run fails:
+# delete that file and fix the role.
+#
+# Run it by hand after any change to the deploy roles or bucket policies.
+on:
+  workflow_dispatch:
+    inputs:
+      prod_bucket:
+        description: Name of the PROD site bucket (terraform output bucket_name in prod)
+        type: string
+        required: true
+      prod_distribution_id:
+        description: Id of the PROD distribution (terraform output distribution_id in prod)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  dev-role-cannot-touch-prod:
+    name: Dev role is refused on prod
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The dev environment: this job receives the DEV role and nothing else
+    environment: dev
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      # Inputs go through the environment, never straight into a script line
+      PROD_BUCKET: ${{ inputs.prod_bucket }}
+      PROD_DISTRIBUTION_ID: ${{ inputs.prod_distribution_id }}
+      DEV_BUCKET: ${{ vars.S3_BUCKET }}
+    steps:
+      - name: Assume the dev deploy role through OIDC
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: isolation-test-${{ github.run_id }}
+
+      - name: Refuse to run against the dev bucket by mistake
+        run: |
+          if [ "$PROD_BUCKET" = "$DEV_BUCKET" ]; then
+            echo "::error::prod_bucket is the dev bucket. Enter the PROD bucket name."
+            exit 1
+          fi
+
+      # Positive control: proves the credentials work, so a refusal below
+      # means "not allowed", not "not signed in".
+      - name: Control - the dev role can list its own bucket
+        run: aws s3 ls "s3://$DEV_BUCKET" > /dev/null
+
+      - name: The dev role must not write to the prod bucket
+        run: |
+          echo "isolation test, run $GITHUB_RUN_ID" > isolation-test.txt
+          if out=$(aws s3 cp isolation-test.txt "s3://$PROD_BUCKET/isolation-test.txt" 2>&1); then
+            echo "::error::The write to prod SUCCEEDED. Isolation is broken. Delete isolation-test.txt from the prod bucket."
+            exit 1
+          fi
+          echo "$out"
+          if ! printf '%s' "$out" | grep -q "AccessDenied"; then
+            echo "::error::The write failed, but not with AccessDenied. Check the bucket name."
+            exit 1
+          fi
+          echo "PASS: write to prod refused with AccessDenied"
+
+      - name: The dev role must not invalidate the prod distribution
+        run: |
+          if out=$(aws cloudfront create-invalidation --distribution-id "$PROD_DISTRIBUTION_ID" --paths "/isolation-test.txt" 2>&1); then
+            echo "::error::The invalidation of prod SUCCEEDED. Isolation is broken."
+            exit 1
+          fi
+          echo "$out"
+          if ! printf '%s' "$out" | grep -q "AccessDenied"; then
+            echo "::error::The invalidation failed, but not with AccessDenied. Check the distribution id."
+            exit 1
+          fi
+          echo "PASS: invalidation of prod refused with AccessDenied"
+
+      - name: Record the result
+        run: |
+          {
+            echo "### Isolation test passed"
+            echo "- Signed in as the dev deploy role (control step succeeded)"
+            echo "- Write to the prod bucket: refused (AccessDenied)"
+            echo "- Invalidation of the prod distribution: refused (AccessDenied)"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,99 @@
+name: Deploy site
+description: Upload a built site to one environment's bucket, refresh CloudFront, and verify it.
+
+inputs:
+  role-arn:
+    description: IAM role to assume through OIDC for this environment
+    required: true
+  bucket:
+    description: S3 bucket to upload into
+    required: true
+  distribution-id:
+    description: CloudFront distribution to invalidate
+    required: true
+  site-url:
+    description: Public URL of this environment, used by the smoke test
+    required: true
+  expected-commit:
+    description: Commit the deployed site must report in build-info.json
+    required: true
+  environment-name:
+    description: Name shown in the run summary (dev or prod)
+    required: true
+  source-dir:
+    description: Folder that holds the built site
+    required: false
+    default: dist
+  aws-region:
+    description: AWS region of the bucket
+    required: false
+    default: us-east-1
+
+runs:
+  using: composite
+  steps:
+    # A sync with --delete against an empty folder would empty the bucket.
+    - name: Refuse to deploy an empty site
+      shell: bash
+      run: |
+        if [ ! -s "${{ inputs.source-dir }}/index.html" ]; then
+          echo "::error::${{ inputs.source-dir }}/index.html is missing; refusing to deploy"
+          exit 1
+        fi
+
+    - name: Assume the ${{ inputs.environment-name }} deploy role through OIDC
+      uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      with:
+        role-to-assume: ${{ inputs.role-arn }}
+        aws-region: ${{ inputs.aws-region }}
+        role-session-name: deploy-${{ inputs.environment-name }}-${{ github.run_id }}
+
+    # Order matters. Stylesheets and scripts go up first, so a page never
+    # points at an asset that is not there yet. Pages go up second. Files that
+    # left the site are removed last.
+    - name: Upload assets
+      shell: bash
+      run: |
+        aws s3 sync "${{ inputs.source-dir }}/" "s3://${{ inputs.bucket }}" \
+          --exclude "*.html" --exclude "build-info.json" \
+          --cache-control "public, max-age=300"
+
+    # no-cache: browsers and CloudFront re-check pages on every visit, so a
+    # new deployment is never mixed with an old cached page.
+    - name: Upload pages
+      shell: bash
+      run: |
+        aws s3 sync "${{ inputs.source-dir }}/" "s3://${{ inputs.bucket }}" \
+          --exclude "*" --include "*.html" --include "build-info.json" \
+          --cache-control "no-cache"
+
+    # --size-only: everything was just uploaded, so this pass only deletes.
+    - name: Remove files that are no longer part of the site
+      shell: bash
+      run: |
+        aws s3 sync "${{ inputs.source-dir }}/" "s3://${{ inputs.bucket }}" --delete --size-only
+
+    - name: Invalidate the CloudFront cache and wait for it to finish
+      shell: bash
+      run: |
+        id=$(aws cloudfront create-invalidation \
+          --distribution-id "${{ inputs.distribution-id }}" \
+          --paths "/*" --query 'Invalidation.Id' --output text)
+        echo "Invalidation $id created; waiting for it to complete"
+        aws cloudfront wait invalidation-completed \
+          --distribution-id "${{ inputs.distribution-id }}" --id "$id"
+
+    - name: Smoke test
+      shell: bash
+      run: bash scripts/smoke-test.sh "${{ inputs.site-url }}" "${{ inputs.expected-commit }}"
+
+    - name: Record the deployed version
+      shell: bash
+      run: |
+        {
+          echo "### Deployed to ${{ inputs.environment-name }}"
+          echo "- Site: ${{ inputs.site-url }}"
+          echo "- Commit: \`${{ inputs.expected-commit }}\`"
+          echo "- Run: ${{ github.run_id }} by ${{ github.actor }}"
+          echo "- Smoke test: passed"
+        } >> "$GITHUB_STEP_SUMMARY"

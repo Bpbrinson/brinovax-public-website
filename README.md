@@ -1,9 +1,7 @@
 # Brinovax Public Website
 
-The Brinovax Website Hosting marketing site — React + Vite + TypeScript. This is the
-source intended for the **`brinovax-public-website`** GitHub repo that
-`.github/workflows/deploy-website-dev.yml` (in the infrastructure repo) checks out
-and deploys to `dev.brinovax.com`.
+The Brinovax Website Hosting marketing site — React + Vite + TypeScript. This repository
+holds the site's source and the workflows that build and deploy it.
 
 ## Pages
 `/` · `/how-it-works` · `/pricing` · `/about` · `/contact` (+ SPA 404 fallback).
@@ -25,10 +23,21 @@ success client-side. To wire a real endpoint, set `VITE_CONTACT_ENDPOINT` (see
 `.env.example`). No secrets are ever embedded in the client bundle.
 
 ## Deployment
-Deployment is handled by the infrastructure repo's `deploy-website-dev.yml`:
-`npm ci → lint → typecheck → test → build → S3 sync (cache headers, --delete) →
-CloudFront invalidation → health check`. The dev CloudFront distribution already maps
-403/404 → `/index.html`, so client-side routes work on direct navigation.
+The workflows in `.github/workflows/` deploy this site. The hosting itself (bucket,
+CloudFront distribution, certificate, DNS and the deploy roles) is defined in the
+[brinovax-infra-hosting](https://github.com/Bpbrinson/brinovax-infra-hosting) repository.
 
-Rollback = re-run the deploy workflow with an older `ref` (the S3 bucket is versioned).
-See the infrastructure repo's `docs/rollback-process.md`.
+- **Push to `main`**: `scripts/build.sh` runs `npm ci`, lint, the type check, the unit
+  tests and the Vite build. The result is deployed to dev and smoke tested.
+- **Run workflow** (the `Deploy Brinovax website` workflow, started by hand from `main`):
+  the same steps, then the build that passed on dev is promoted to prod. Prod is never
+  rebuilt.
+- **Rollback**: run the `Roll back the site` workflow with an environment and the commit
+  to restore.
+
+The workflows sign in to AWS through GitHub OIDC. No AWS keys are stored in this
+repository. Each GitHub environment (`dev`, `prod`) holds four variables: `AWS_ROLE_ARN`,
+`S3_BUCKET`, `CLOUDFRONT_DISTRIBUTION_ID` and `WEBSITE_URL`.
+
+The distribution answers every path that is not a file with `/index.html` and a 200
+status, so client-side routes work when opened directly.

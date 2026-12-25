@@ -1,0 +1,98 @@
+name: Roll back the site
+
+# Redeploys an earlier commit to one environment. Use it when a release is
+# broken and the fix is not a quick forward change.
+#
+# The chosen commit is rebuilt with the current build script, deployed with
+# the same steps as a normal deployment, and smoke tested.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to roll back
+        type: choice
+        options: [dev, prod]
+        required: true
+      ref:
+        description: Commit SHA or tag to redeploy (the last known good version)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# Shares the deployment queue, so a rollback never overlaps a deployment.
+concurrency:
+  group: deploy-brinovax-website
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    name: Roll back ${{ inputs.environment }} to ${{ inputs.ref }}
+    # The rollback tooling itself must come from main
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ vars.WEBSITE_URL }}
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      # Current tooling: build script, smoke test, deploy action
+      - name: Check out the current tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The version being restored, in its own folder
+      - name: Check out the version to restore
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: restore
+          # Full history and tags, so a short SHA, a full SHA or a tag all work.
+          # (Passing a short SHA straight to actions/checkout fails: it treats
+          # anything that is not 40 characters as a branch or tag name.)
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Resolve the commit being restored
+        id: target
+        env:
+          TARGET_REF: ${{ inputs.ref }}
+        run: |
+          sha="$(git -C restore rev-parse --verify "${TARGET_REF}^{commit}")" || {
+            echo "::error::'${TARGET_REF}' is not a commit or tag in this repository"
+            exit 1
+          }
+          git -C restore checkout --quiet --detach "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: restore/package-lock.json
+
+      - name: Build the restored version
+        run: bash scripts/build.sh restore dist
+        env:
+          BUILD_COMMIT: ${{ steps.target.outputs.sha }}
+          # The restored version was live before; do not let an old broken
+          # link stop an emergency rollback.
+          LINK_CHECK: warn
+          # Same reason: its old lint or test failures must not block it.
+          SKIP_CHECKS: "1"
+
+      - name: Deploy and verify
+        uses: ./.github/actions/deploy
+        with:
+          environment-name: ${{ inputs.environment }}
+          role-arn: ${{ vars.AWS_ROLE_ARN }}
+          bucket: ${{ vars.S3_BUCKET }}
+          distribution-id: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+          site-url: ${{ vars.WEBSITE_URL }}
+          expected-commit: ${{ steps.target.outputs.sha }}
